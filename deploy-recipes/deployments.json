@@ -1,7 +1,7 @@
 {
-  "rpc_url": "https://rpc.fullnode.kuru.io",
-  "owner": "0x04c9495D7fCb42557348Cd061590d99D8B8Ce04A",
-  "WMON": "0x760AfE86e5de5fa0Ee542fc7B7B713e1c5425701",
-  "KuruFlowRouter": "0x61f73d1bF59e87E28a4e019dF27d4DF68e74397E",
-  "KuruFlowEntrypoint": "0xc8bF2DD25124C4E89DEB354E73CB736A802451eD"
+  "rpc_url": "",
+  "owner": "",
+  "WMON": "",
+  "KuruFlowRouter": "",
+  "KuruFlowEntrypoint": ""
 }

@@ -127,6 +127,57 @@ interface ILBPair {
     function swap(bool swapForY, address to) external returns (bytes32 amountsOut);
 }
 
+struct PoolKey {
+    address currency0;
+    address currency1;
+    uint24 fee;
+    int24 tickSpacing;
+    address hooks;
+}
+
+type BalanceDelta is int256;
+
+interface IPoolManager {
+    struct SwapParams {
+        bool zeroForOne;
+        int256 amountSpecified;
+        uint160 sqrtPriceLimitX96;
+    }
+
+    function unlock(bytes calldata data) external returns (bytes memory);
+    function swap(
+        PoolKey memory key,
+        SwapParams memory params,
+        bytes calldata hookData
+    )
+        external
+        returns (BalanceDelta);
+
+    function take(address currency, address to, uint256 amount) external;
+    function settle() external payable returns (uint256 paid);
+    /// @notice Writes the current ERC20 balance of the specified currency to transient storage
+    /// This is used to checkpoint balances for the manager and derive deltas for the caller.
+    /// @dev This MUST be called before any ERC20 tokens are sent into the contract, but can be skipped
+    /// for native tokens because the amount to settle is determined by the sent value.
+    /// However, if an ERC20 token has been synced and not settled, and the caller instead wants to settle
+    /// native funds, this function can be called with the native currency to then be able to settle the native currency
+    function sync(address currency) external;
+}
+
+library BalanceDeltaLibrary {
+    function amount0(BalanceDelta balanceDelta) internal pure returns (int128 _amount0) {
+        assembly {
+            _amount0 := sar(128, balanceDelta)
+        }
+    }
+
+    function amount1(BalanceDelta balanceDelta) internal pure returns (int128 _amount1) {
+        assembly {
+            _amount1 := signextend(15, balanceDelta)
+        }
+    }
+}
+
 // ───────────────────────────── Libraries ───────────────────────────────────────
 
 library Approve {
@@ -439,6 +490,7 @@ contract KuruFlowRouter is ReentrancyGuardTransient {
     uint8 private constant PT_CURVE = 5;
     uint8 private constant PT_PALINDROME_FI = 6;
     uint8 private constant PT_LIQUIDITY_BOOK = 7;
+    uint8 private constant PT_UNIV4 = 8;
 
     function _swap(uint256 ptr, address tokenIn, uint256 amountIn) private {
         uint8 pType = InputStream.readUint8(ptr);
@@ -458,6 +510,8 @@ contract KuruFlowRouter is ReentrancyGuardTransient {
             _swapPalindromeFi(ptr, tokenIn, amountIn);
         } else if (pType == PT_LIQUIDITY_BOOK) {
             _swapLiquidityBook(ptr, tokenIn, amountIn);
+        } else if (pType == PT_UNIV4) {
+            _swapUniV4(ptr, tokenIn, amountIn);
         } else {
             revert KuruFlowErrors.InvalidPoolType();
         }
@@ -497,6 +551,9 @@ contract KuruFlowRouter is ReentrancyGuardTransient {
 
     // ───── Uniswap V3 style ----------------------------------------------------
     address private lastPool = IMPOSSIBLE;
+    
+    // ───── Uniswap V4 style ----------------------------------------------------
+    address private lastManager = IMPOSSIBLE;
 
     function _swapUniV3(uint256 ptr, address tokenIn, uint256 amountIn) private {
         address pool = InputStream.readAddress(ptr);
@@ -671,6 +728,86 @@ contract KuruFlowRouter is ReentrancyGuardTransient {
         // Execute Swap Operation
         ILBPair(pool).swap(swapForY, address(this));
     }
+
+    // ───── Uniswap V4 swap -----------------------------------------------------------
+    function _swapUniV4(uint256 ptr, address tokenIn, uint256 amountIn) private {
+        address manager = InputStream.readAddress(ptr);
+        PoolKey memory key;
+        key.currency0 = InputStream.readAddress(ptr);
+        key.currency1 = InputStream.readAddress(ptr);
+        key.fee = InputStream.readUint24(ptr);
+        key.tickSpacing = int24(uint24(InputStream.readUint24(ptr)));
+        key.hooks = InputStream.readAddress(ptr);
+
+        bytes memory hookData = InputStream.readBytes(ptr);
+
+        bytes memory data = abi.encode(key, tokenIn, amountIn, hookData);
+        
+        lastManager = manager;
+        IPoolManager(manager).unlock(data);
+
+        require(lastManager == IMPOSSIBLE, KuruFlowErrors.UniV4CallbackMissed());
+    }
+
+    function unlockCallback(bytes calldata data) external returns (bytes memory) {
+        address manager = lastManager;
+        require(msg.sender == manager, KuruFlowErrors.UniV4CallbackInvalidSource());
+        
+        (PoolKey memory key, address tokenIn, uint256 amountIn, bytes memory hookData) =
+            abi.decode(data, (PoolKey, address, uint256, bytes));
+
+        bool zeroForOne = tokenIn == key.currency0;
+        if (!zeroForOne) {
+            require(tokenIn == key.currency1, KuruFlowErrors.InvalidTokenIn());
+        }
+
+        IPoolManager.SwapParams memory params = IPoolManager.SwapParams({
+            zeroForOne: zeroForOne,
+            amountSpecified: -int256(amountIn),
+            sqrtPriceLimitX96: zeroForOne ? MIN_SQRT_RATIO : MAX_SQRT_RATIO
+        });
+
+        BalanceDelta delta = IPoolManager(manager).swap(key, params, hookData);
+        
+        int128 delta0 = BalanceDeltaLibrary.amount0(delta);
+        int128 delta1 = BalanceDeltaLibrary.amount1(delta);
+
+        // Handle currency0 deltas
+        if (delta0 < 0) {
+            uint256 amount = uint256(int256(-delta0));
+            if (key.currency0 == address(0)) {
+                // Native currency - settle with value
+                IPoolManager(manager).settle{value: amount}();
+            } else {
+                // ERC20: sync, transfer, then settle
+                IPoolManager(manager).sync(key.currency0);
+                IERC20(key.currency0).safeTransfer(manager, amount);
+                IPoolManager(manager).settle();
+            }
+        } else if (delta0 > 0) {
+            IPoolManager(manager).take(key.currency0, address(this), uint256(int256(delta0)));
+        }
+
+        // Handle currency1 deltas
+        if (delta1 < 0) {
+            uint256 amount = uint256(int256(-delta1));
+            if (key.currency1 == address(0)) {
+                // Native currency - settle with value, no sync
+                IPoolManager(manager).settle{value: amount}();
+            } else {
+                // ERC20: sync, transfer, then settle
+                IPoolManager(manager).sync(key.currency1);
+                IERC20(key.currency1).safeTransfer(manager, amount);
+                IPoolManager(manager).settle();
+            }
+        } else if (delta1 > 0) {
+            IPoolManager(manager).take(key.currency1, address(this), uint256(int256(delta1)));
+        }
+
+        lastManager = IMPOSSIBLE;
+        return "";
+    }
+
     // ─────────────────────────── Utils ─────────────────────────────────────────
 
     function _toU96(uint256 x) private pure returns (uint96 y) {
